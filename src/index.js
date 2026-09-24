@@ -267,18 +267,6 @@ const TOOLS = [
     },
   },
   {
-    name: "align_sequences",
-    description: "Perform global pairwise sequence alignment (EMBOSS Needle via EBI) between two protein sequences, returning aligned sequences, percent identity/similarity, and mismatch regions.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        sequence_a: { type: "string", description: "First protein sequence (e.g. query)" },
-        sequence_b: { type: "string", description: "Second protein sequence (e.g. a hit)" },
-      },
-      required: ["sequence_a", "sequence_b"],
-    },
-  },
-  {
     name: "search_and_align",
     description: "Search for the top nearest-neighbor proteins to a query sequence, then align the query against both the meso hit and its thermo homolog for each result.",
     inputSchema: {
@@ -324,10 +312,6 @@ async function handleToolCall(env, name, args) {
     const cleaned = cleanSequence(args.query_sequence);
     const vector = await embedSequence(cleaned);
     return await searchSupabase(env, vector, args.top_k || 10);
-  }
-
-  if (name === "align_sequences") {
-    return await alignSequences(args.sequence_a, args.sequence_b);
   }
 
   if (name === "search_and_align") {
