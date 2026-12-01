@@ -32,20 +32,47 @@ Each hit has: `pair_id`, `meso_pid` / `thermo_pid` (UniProt accessions), taxonom
 ---
 Repository contents
 ```
-src/index.js     The Worker: input checks, calls to each service, MCP JSON-RPC handling
-wrangler.toml    Cloudflare Worker config (name: learn2therm1kmeso)
+learn2therm-mcp-server/
+├── README.md
+├── wrangler.toml                     Cloudflare Worker config (name: learn2therm1kmeso)
+├── src/
+│   └── index.js                      The Worker: input checks, calls to each service, MCP JSON-RPC handling
+├── modal/
+│   ├── embed_endpoint.py             Modal web endpoint: ESM-2 650M embedding (Hugging Face, T4 GPU)
+│   └── structure_endpoint.py         Modal web endpoints: get_structure / align_structures (A10G GPU)
+├── supabase/
+│   └── learn2therm_supabase_setup.sql  Table, permissions and vector-search function
+└── notebooks/                        How the database was built, step by step (run on Modal)
+    ├── 01_download_filter_embed_learn2therm.ipynb
+    ├── 02_backend_modules_config_and_services.ipynb
+    ├── 03_package_csv_for_supabase.ipynb
+    ├── 04_upload_10k_subset_to_supabase.ipynb
+    ├── 05_select_1000_meso_and_build_mcp_endpoints.ipynb
+    └── 06_query_search_huggingface_fallback.ipynb
 ```
+Data files (CSV, embeddings, the raw learn2therm archive) are not stored in this repository because of their size. They are kept in the Modal Volume `learn2therm-12072026`.
+---
+Data pipeline: how the database was built
+The notebooks were run in order on Modal, with the Volume `learn2therm-12072026` mounted at `/data`.
+Step	Notebook	What it does
+1	`01_download_filter_embed_learn2therm.ipynb`	Notebook 1: downloads the learn2therm database (`database.tar.gz`, Figshare file 42123705), extracts it and inspects the CSV tables.<br>Notebook 2: filters mesophile–thermophile homolog pairs with DuckDB to 90–100% sequence identity and ≥80% coverage of both query and subject.<br>Notebook 3: embeds every protein with NVIDIA's hosted ESM-2 650M (1280-d, mean-pooled, L2-normalised).<br>Notebook 4: builds FAISS cosine-search indices and a UMAP of the embedding space, with PID search, sequence search and interactive query plots.
+2	`02_backend_modules_config_and_services.ipynb`	Develops and tests the reusable Python modules: `config.py`, `volume_repository.py` (reads the exported dataset from the Volume), `embedding_service.py`, `alignment_service.py` and `structure_service.py`.
+3	`03_package_csv_for_supabase.ipynb`	Notebook 5: packages the results into Supabase-ready CSV files: `proteins_for_supabase.csv` (44,879 proteins), `homolog_relationships_for_supabase.csv` (74,730 pairs) and 23 `protein_embeddings_*.csv` chunks in pgvector format, then tests search against those CSVs.
+4	`04_upload_10k_subset_to_supabase.ipynb`	(Earlier version, not used by the current MCP.) Uploads a 10,000-relationship subset into three normalised tables (`proteins`, `protein_embeddings`, `homolog_relationships`) with the Supabase Python client.
+5	`05_select_1000_meso_and_build_mcp_endpoints.ipynb`	Selects the first 1,000 unique mesophilic proteins (in order of appearance in the homolog-relationship file), collects all their thermophilic homologs, and joins metadata and embeddings into one row per pair: `learn2therm_first_1000_meso_with_thermo_pairs.csv` (2,672 rows, 30 columns). This is the data in the `learn2therm_1k_meso` table. It also writes and deploys `embed_endpoint.py` and `structure_endpoint.py` (saved in `modal/`) and tests the Cloudflare Worker.
+6	`06_query_search_huggingface_fallback.ipynb`	Searches with self-hosted Hugging Face ESM-2 after NVIDIA's endpoint was retired (2026-08-25), and records the caveat about comparing old and new embeddings.
+Notebook outputs are kept so results can be read without re-running. Credentials were removed. The notebooks read keys from Modal Secrets (`NVIDIA`, Supabase) at run time.
 ---
 Setup
 1. Supabase (vector database)
 The search uses a single table, `learn2therm_1k_meso`. It holds the first 1,000 mesophilic proteins and all their thermophilic homologs: 2,672 pairs, with 1280-dimensional ESM-2 embeddings for both the meso and the thermo protein.
 Create a Supabase project. Keep Enable Data API on.
-In the SQL Editor, run STEP A of `learn2therm_supabase_setup.sql`. This enables pgvector, creates the table, enables RLS and grants access to `service_role` only.
+In the SQL Editor, run STEP A of `supabase/learn2therm_supabase_setup.sql`. This enables pgvector, creates the table, enables RLS and grants access to `service_role` only.
 Import the data with Table Editor → Insert → Import data from CSV. The dashboard importer accepts files up to 100 MB, so the CSV is split into two parts:
 `learn2therm_1k_meso_part1.csv` (1,336 rows)
 `learn2therm_1k_meso_part2.csv` (1,336 rows)
 Check the import with `select count(*) from learn2therm_1k_meso;`, which should return `2672`.
-Run STEP B of `learn2therm_supabase_setup.sql`. This converts the embedding columns to `vector(1280)`, creates `match_learn2therm_meso_1k(query_embedding, match_count)` and reloads the API schema.
+Run STEP B of `supabase/learn2therm_supabase_setup.sql`. This converts the embedding columns to `vector(1280)`, creates `match_learn2therm_meso_1k(query_embedding, match_count)` and reloads the API schema.
 The source CSV (`learn2therm_first_1000_meso_with_thermo_pairs.csv`) is kept in the Modal Volume `learn2therm-12072026`, under `learn2therm_esm2/supabase_export/first_1000_meso/`.
 2. Modal endpoints
 The Worker calls three Modal web endpoints, set as constants at the top of `src/index.js`:
@@ -53,7 +80,14 @@ Constant	Modal app	Purpose
 `MODAL_EMBED_URL`	`protein-embed-endpoint`	ESM-2 650M embedding (`facebook/esm2_t33_650M_UR50D`), mean-pooled over residues, L2-normalised
 `MODAL_GET_STRUCTURE_URL`	`protein-structure-endpoint`	Single structure (AlphaFold DB → ESMFold fallback)
 `MODAL_STRUCTURE_ALIGN_URL`	`protein-structure-endpoint`	Structure superposition, RMSD and overlay image
-These apps are deployed separately with `modal deploy embed_endpoint.py` and `modal deploy structure_endpoint.py`. If you redeploy them under a different Modal account or name, update the URLs in `src/index.js`.
+The code for both apps is in `modal/`. To deploy from your own computer (no Modal notebook needed):
+```bash
+pip install modal
+modal setup                      # log in once (on Windows: python -m modal setup)
+modal deploy modal/embed_endpoint.py
+modal deploy modal/structure_endpoint.py
+```
+If you redeploy them under a different Modal account or name, update the URLs in `src/index.js`.
 3. Cloudflare Worker
 The Worker needs two secrets:
 Secret	Value
