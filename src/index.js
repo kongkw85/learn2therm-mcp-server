@@ -179,6 +179,20 @@ function checkAtoms(atoms) {
   return value;
 }
 
+// Tool arguments can arrive as strings ("false", "0.7") depending on the client, so coerce them.
+function parseBool(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value === "string") return !["false", "0", "no", "off"].includes(value.trim().toLowerCase());
+  return Boolean(value);
+}
+
+function parseNumber(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const number = Number(value);
+  if (!Number.isFinite(number)) throw new Error(`Expected a number, got ${value}`);
+  return number;
+}
+
 async function alignStructures(querySequence, queryAlphafoldId, hitSequence, hitAlphafoldId, options = {}) {
   const response = await fetch(MODAL_STRUCTURE_ALIGN_URL, {
     method: "POST",
@@ -189,9 +203,9 @@ async function alignStructures(querySequence, queryAlphafoldId, hitSequence, hit
       hit_sequence: hitSequence,
       hit_alphafold_id: hitAlphafoldId || null,
       atoms: checkAtoms(options.atoms),
-      include_query_model: options.include_query_model !== false,
+      include_query_model: parseBool(options.include_query_model, true),
       fit_range: options.fit_range || null,
-      fit_min_plddt: options.fit_min_plddt ?? null,
+      fit_min_plddt: parseNumber(options.fit_min_plddt),
     }),
   });
   if (!response.ok) {
