@@ -108,6 +108,16 @@ def _fetch_alphafold_pdb(alphafold_id: str) -> tuple[Optional[str], Optional[str
     return None, f"AlphaFold DB returned HTTP {response.status_code} for {pdb_url}"
 
 
+def _mean_plddt_from_pdb(pdb_text: str) -> Optional[float]:
+    """Mean CA pLDDT from the B-factor column, on a 0-1 scale (AlphaFold DB stores 0-100)."""
+    values = [float(l[60:66]) for l in pdb_text.splitlines()
+              if l.startswith("ATOM") and l[12:16].strip() == "CA" and l[60:66].strip()]
+    if not values:
+        return None
+    mean = sum(values) / len(values)
+    return mean / 100.0 if mean > 1.0 else mean
+
+
 def _check_atoms(atoms: str) -> str:
     if atoms not in ATOM_SETS:
         raise ValueError(f"atoms must be one of {sorted(ATOM_SETS)}, got {atoms!r}")
@@ -272,7 +282,7 @@ def get_structure(request: SoloStructureRequest):
                 return {
                     "pdb": _filter_pdb_text(pdb_text, request.atoms),
                     "source": "alphafold_db",
-                    "plddt_mean": None,
+                    "plddt_mean": _mean_plddt_from_pdb(pdb_text),
                     "alphafold_error": None,
                     "atoms": request.atoms,
                 }
@@ -313,7 +323,7 @@ def align_structures(request: AlignRequest):
             if alphafold_id:
                 pdb_text, af_error = _fetch_alphafold_pdb(alphafold_id)
                 if pdb_text:
-                    return pdb_text, "alphafold_db", None, None
+                    return pdb_text, "alphafold_db", _mean_plddt_from_pdb(pdb_text), None
                 pdb_text, plddt = _predict_structure(sequence)
                 return pdb_text, "esmfold", plddt, af_error
             pdb_text, plddt = _predict_structure(sequence)
