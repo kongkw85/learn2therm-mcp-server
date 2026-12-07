@@ -5,7 +5,8 @@ An [MCP](https://modelcontextprotocol.io) server, running as a Cloudflare Worker
 Give it a protein sequence and it will:
 
 - embed the sequence with **ESM-2 (650M)** and find the most similar **mesophilic** proteins, each returned with its **thermophilic homolog**, growth temperatures and alignment statistics;
-- optionally align your query against each hit and its thermophilic partner (EMBOSS Needle);
+- or search the **thermophilic** proteins instead (`target: "thermo"`);
+- optionally align your query against each hit and its thermophilic partner (global alignment with EMBOSS Needle's settings, run on Modal);
 - fetch or predict 3D structures (AlphaFold DB, or ESMFold as a fallback) and superimpose a query with a hit (RMSD plus an overlay image).
 
 Live endpoint: `https://learn2therm1kmeso.kongkw85.workers.dev`
@@ -21,8 +22,8 @@ MCP client (e.g. Claude)
 Cloudflare Worker  (this repo: src/index.js)
         │
         ├─► Modal: protein-embed-endpoint ─────► ESM-2 650M embedding (1280-d, L2-normalised)
-        ├─► Supabase (pgvector) ───────────────► match_learn2therm_meso_1k(): cosine search over meso embeddings
-        ├─► EBI EMBOSS Needle ─────────────────► pairwise sequence alignment
+        ├─► Supabase (pgvector) ───────────────► match_learn2therm_meso_1k() / match_learn2therm_thermo_1k(): cosine search
+        ├─► Modal: align_sequences (CPU) ──────► pairwise global alignment (Biopython, EMBOSS Needle settings)
         └─► Modal: protein-structure-endpoint ─► AlphaFold DB / ESMFold structures, superposition, RMSD
 ```
 
@@ -34,10 +35,10 @@ The Worker itself has no model or database inside it. It checks the input, calls
 
 | Tool | What it does | Inputs |
 |---|---|---|
-| `search_meso_hits` | Embeds the query and returns the top-*k* nearest meso proteins, each paired with its thermo homolog (one row per meso–thermo pair). | `query_sequence` (required), `top_k` (default 10) |
-| `search_and_align` | Runs `search_meso_hits`, then aligns the query against **both** the meso hit and its thermo homolog for every result: % identity, % similarity, % gaps, aligned sequences and mismatch regions. | `query_sequence` (required), `top_k` (default 10), `concurrency` (default 4) |
-| `get_structure` | Returns one structure as PDB text: AlphaFold DB if `alphafold_id` is given and available, otherwise predicted with ESMFold. pLDDT is kept in the B-factor column. Includes the source and mean pLDDT. | `sequence` (required), `alphafold_id`, `atoms` (`all` / `backbone` / `ca`, default `all`) |
-| `align_structures` | Gets structures for a query and a hit, superimposes them, and returns the RMSD over the fitted residues (`rmsd_fit`) and over all aligned residues (`rmsd_all_aligned`), per-residue CA deviations, pLDDT, a PNG overlay and a multi-model PDB (MODEL 1 = query, MODEL 2 = aligned hit). | `query_sequence`, `hit_sequence` (required), `query_alphafold_id`, `hit_alphafold_id`, `atoms` (default `all`), `include_query_model` (default `true`), `fit_range` (e.g. `11-96`), `fit_min_plddt` (e.g. `0.7`) |
+| `search_meso_hits` | Embeds the query and returns the *k* nearest **distinct** proteins of the searched kind, each with **all** its partners (one row per meso–thermo pair, so there can be more rows than `top_k`). `target: "meso"` (default) compares the query with the mesophilic proteins, `"thermo"` with the thermophilic ones; `cosine_similarity` is to the protein searched and each row has `search_target`. | `query_sequence` (required), `top_k` (1–50, default 10), `target` (`meso` / `thermo`) |
+| `search_and_align` | Runs `search_meso_hits`, then aligns the query against **both** the meso and the thermo protein of every row, in one request to Modal: global Needleman–Wunsch with EMBOSS Needle's defaults (BLOSUM62, gap open 10, extend 0.5, end gaps free). Returns aligned sequences, % identity, % similarity, % gaps (of the alignment length) and mismatch regions (`start`/`end` = 0-based alignment columns, `query_start`/`query_end` = query residue numbers). | `query_sequence` (required), `top_k`, `target` |
+| `get_structure` | Returns one structure as PDB text: AlphaFold DB if `alphafold_id` is given **and its model has exactly the given sequence**; otherwise predicted from the given sequence with ESMFold, with the reason in `alphafold_error`. pLDDT is kept in the B-factor column. Includes the source and mean pLDDT. | `sequence` (required), `alphafold_id`, `atoms` (`all` / `backbone` / `ca`, default `all`) |
+| `align_structures` | Gets structures for a query and a hit (same AlphaFold DB / ESMFold rule as `get_structure`), superimposes them, and returns the RMSD over the fitted residues (`rmsd_fit`) and over all aligned residues (`rmsd_all_aligned`), per-residue CA deviations, pLDDT, a PNG overlay and a multi-model PDB (MODEL 1 = query, MODEL 2 = aligned hit). | `query_sequence`, `hit_sequence` (required), `query_alphafold_id`, `hit_alphafold_id`, `atoms` (default `all`), `include_query_model` (default `true`), `fit_range` (e.g. `11-96`), `fit_min_plddt` (e.g. `0.7`) |
 
 **Keeping structure results small:** MCP clients cap the size of a tool result (Claude: about 25,000 tokens). An all-atom, two-model PDB for a ~120-residue protein is ~130 KB and gets cut off. For overlays and RMSD, `atoms: "ca"` (~18 KB for two models) or `include_query_model: false` is enough; the query never moves, so it can be fetched once with `get_structure`.
 
@@ -108,6 +109,7 @@ The search uses a single table, `learn2therm_1k_meso`. It holds the first 1,000 
 
    Check the import with `select count(*) from learn2therm_1k_meso;`, which should return `2672`.
 4. Run **STEP B** of `supabase/learn2therm_supabase_setup.sql`. This converts the embedding columns to `vector(1280)`, creates `match_learn2therm_meso_1k(query_embedding, match_count)` and reloads the API schema.
+5. Run `supabase/update_distinct_and_thermo_search.sql`. This makes `match_count` count distinct proteins, adds `match_learn2therm_thermo_1k(query_embedding, match_count)` for the thermophilic search, and limits both functions to the secret key.
 
 The source CSV (`learn2therm_first_1000_meso_with_thermo_pairs.csv`) is kept in the Modal Volume `learn2therm-12072026`, under `learn2therm_esm2/supabase_export/first_1000_meso/`.
 
@@ -120,6 +122,7 @@ The Worker calls three Modal web endpoints, set as constants at the top of `src/
 | `MODAL_EMBED_URL` | `protein-embed-endpoint` | ESM-2 650M embedding (`facebook/esm2_t33_650M_UR50D`), mean-pooled over residues, L2-normalised |
 | `MODAL_GET_STRUCTURE_URL` | `protein-structure-endpoint` | Single structure (AlphaFold DB → ESMFold fallback) |
 | `MODAL_STRUCTURE_ALIGN_URL` | `protein-structure-endpoint` | Structure superposition, RMSD and overlay image |
+| `MODAL_ALIGN_SEQUENCES_URL` | `protein-structure-endpoint` | Pairwise sequence alignment for `search_and_align` (CPU only) |
 
 The code for both apps is in `modal/`. To deploy from your own computer (no Modal notebook needed):
 
@@ -187,7 +190,8 @@ This sequence is in the database, so the top hit should be `A0A024P9D1` with `co
 | `Supabase RPC failed (401/403)` or `permission denied` | Wrong or old key, or the publishable key was used | Set `SUPABASE_KEY` to the project's secret key and click **Deploy** |
 | Supabase does not respond / project paused | Free-plan projects pause after about a week without database activity | Resume it in the Supabase dashboard. Use it regularly or download backups. |
 | `Embedding request failed (502)` | The Modal embedding endpoint is down, or is still the retired NVIDIA version | Redeploy `embed_endpoint.py` (Hugging Face ESM-2 version) |
-| `EBI alignment job timed out` | The EBI service is slow or busy | Retry, or lower `top_k` / `concurrency` |
+| `Sequence alignment failed (404)` | `align_sequences` is not deployed yet | Redeploy `modal/structure_endpoint.py`; check the URL it prints matches `MODAL_ALIGN_SEQUENCES_URL` |
+| `Supabase RPC failed (404) ... match_learn2therm_thermo_1k` | The update SQL has not been run | Run `supabase/update_distinct_and_thermo_search.sql` |
 
 ---
 
@@ -195,9 +199,8 @@ This sequence is in the database, so the top hit should be `A0A024P9D1` with `co
 
 - **Embedding model change:** the database embeddings were created with NVIDIA's hosted ESM-2 650M API, which was retired on 2026-08-25. Query embeddings now come from the Hugging Face copy of the same model running on Modal. Rankings should be very close, but cosine values may differ slightly from the original pipeline, so treat borderline hits with care.
 - **Scope:** the search covers the 1,000-meso subset (2,672 homolog pairs), not the full learn2therm dataset.
-- **No authentication:** anyone with the Worker URL can call it. Supabase access is limited by the secret key held in the Worker, but Modal and EBI usage triggered through the Worker is not limited.
-- **EBI contact email:** EMBOSS Needle requires an email address for each job. It is hard-coded in `alignSequences()` in `src/index.js`, so change it if someone else maintains this server.
-- `search_and_align` sends two EBI jobs per hit and polls for up to about 60 seconds per job, so large `top_k` values are slow.
+- **No authentication:** anyone with the Worker URL can call it. Supabase access is limited by the secret key held in the Worker, but Modal usage triggered through the Worker is not limited.
+- **Tool errors** (bad input, a service down) come back as normal results with `isError: true` and the reason as text, so the client can see what went wrong.
 
 ---
 
@@ -206,4 +209,4 @@ This sequence is in the database, so the top hit should be `A0A024P9D1` with `co
 - Dataset: learn2therm mesophile–thermophile protein pairs
 - Embeddings: ESM-2 (Meta AI, `facebook/esm2_t33_650M_UR50D`)
 - Structures: AlphaFold Protein Structure Database (EMBL-EBI / Google DeepMind) and ESMFold
-- Alignments: EMBOSS Needle via EMBL-EBI Job Dispatcher
+- Alignments: Biopython `PairwiseAligner`, with the default settings of EMBOSS Needle
