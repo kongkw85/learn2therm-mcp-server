@@ -21,6 +21,9 @@ image = (
 
 # The prediction API returns the URL of the current model file, so the endpoint keeps
 # working when AlphaFold DB moves to a new model version (a fixed ..._v4.pdb URL 404s then).
+# Sequence alignment needs no GPU or ML libraries, so it runs on a small CPU image.
+light_image = modal.Image.debian_slim().pip_install("fastapi[standard]", "biopython==1.84")
+
 ALPHAFOLD_API_URL = "https://alphafold.ebi.ac.uk/api/prediction/{id}"
 ESMFOLD_MODEL = "facebook/esmfold_v1"
 
@@ -44,6 +47,11 @@ class AlignRequest(BaseModel):
     include_query_model: bool = True  # False: combined_pdb holds only the superposed hit
     fit_range: Optional[str] = None  # query residue numbers to fit on, e.g. "11-96" or "5-40,60-90"
     fit_min_plddt: Optional[float] = None  # fit only residues with pLDDT >= this (0-1 or 0-100) in both models
+
+
+class AlignSequencesRequest(BaseModel):
+    query_sequence: str
+    targets: list[str]  # one or more sequences to align the query against
 
 
 _model = None
@@ -170,6 +178,107 @@ def _parse_ranges(spec: Optional[str]) -> Optional[set]:
     return residues
 
 
+def _sequence_from_pdb_text(pdb_text: str) -> str:
+    from Bio.SeqUtils import seq1
+
+    return "".join(seq1(l[17:20].strip()) or "X" for l in pdb_text.splitlines()
+                   if l.startswith("ATOM") and l[12:16].strip() == "CA")
+
+
+def _clean(sequence: str) -> str:
+    import re
+
+    return re.sub(r"\s+", "", str(sequence or "")).upper().rstrip("*")
+
+
+def _resolve_structure(sequence: str, alphafold_id: Optional[str]):
+    """Returns (pdb_text, source, plddt_mean, alphafold_note).
+
+    Uses the AlphaFold DB model only if its sequence is identical to `sequence`; otherwise
+    (no ID, not found, or a different sequence such as another isoform or an updated entry)
+    the structure is predicted from `sequence` with ESMFold, and alphafold_note says why.
+    """
+    sequence = _clean(sequence)
+    note = None
+    if alphafold_id:
+        pdb_text, note = _fetch_alphafold_pdb(alphafold_id)
+        if pdb_text:
+            model_sequence = _sequence_from_pdb_text(pdb_text)
+            if model_sequence == sequence:
+                return pdb_text, "alphafold_db", _mean_plddt_from_pdb(pdb_text), None
+            note = (f"AlphaFold DB model for {alphafold_id} has a different sequence "
+                    f"({len(model_sequence)} aa vs {len(sequence)} aa given); "
+                    "predicted with ESMFold from the given sequence instead.")
+    pdb_text, plddt = _predict_structure(sequence)
+    return pdb_text, "esmfold", plddt, note
+
+
+def _needle_aligner(end_gaps_free: bool = True):
+    """Global aligner with EMBOSS Needle's defaults: BLOSUM62, gap open 10, extend 0.5,
+    end gaps not penalised (Needle's endweight=false)."""
+    from Bio import Align
+
+    aligner = Align.PairwiseAligner()
+    aligner.mode = "global"
+    aligner.substitution_matrix = Align.substitution_matrices.load("BLOSUM62")
+    aligner.open_gap_score = -10
+    aligner.extend_gap_score = -0.5
+    if end_gaps_free:
+        aligner.end_gap_score = 0
+    return aligner
+
+
+def _mismatch_regions(aligned_a: str, aligned_b: str) -> list:
+    """Runs of differing alignment columns. start/end are 0-based alignment columns;
+    query_start/query_end are the query residue numbers (1-based) covered, if any."""
+    regions, start = [], None
+    query_numbers, number = [], 0
+    for ch in aligned_a:
+        if ch != "-":
+            number += 1
+        query_numbers.append(number if ch != "-" else None)
+
+    def close(end):
+        covered = [n for n in query_numbers[start:end + 1] if n is not None]
+        regions.append({"start": start, "end": end,
+                        "query_start": covered[0] if covered else None,
+                        "query_end": covered[-1] if covered else None})
+
+    for i, (a, b) in enumerate(zip(aligned_a, aligned_b)):
+        if a != b and start is None:
+            start = i
+        elif a == b and start is not None:
+            close(i - 1)
+            start = None
+    if start is not None:
+        close(len(aligned_a) - 1)
+    return regions
+
+
+def _needle_align(query: str, target: str, aligner=None) -> dict:
+    """Global alignment with the same statistics EMBOSS Needle reports: identity, similarity
+    (pairs with a positive BLOSUM62 score) and gaps, each as a % of the alignment length."""
+    aligner = aligner or _needle_aligner()
+    alignment = aligner.align(query, target)[0]
+    aligned_query, aligned_hit = alignment[0], alignment[1]
+    matrix = aligner.substitution_matrix
+    length = len(aligned_query)
+    identical = sum(a == b and a != "-" for a, b in zip(aligned_query, aligned_hit))
+    similar = sum(a != "-" and b != "-" and matrix[a][b] > 0 for a, b in zip(aligned_query, aligned_hit))
+    gaps = sum(a == "-" or b == "-" for a, b in zip(aligned_query, aligned_hit))
+    pct = lambda n: round(100.0 * n / length, 1) if length else None
+    return {
+        "aligned_query": aligned_query,
+        "aligned_hit": aligned_hit,
+        "alignment_length": length,
+        "score": float(alignment.score),
+        "percent_identity": pct(identical),
+        "percent_similarity": pct(similar),
+        "percent_gaps": pct(gaps),
+        "mismatch_regions": _mismatch_regions(aligned_query, aligned_hit),
+    }
+
+
 def _plddt(residue) -> float:
     """pLDDT from the CA B-factor on a 0-1 scale (ESMFold writes 0-1, AlphaFold DB 0-100)."""
     b = residue["CA"].get_bfactor()
@@ -185,18 +294,13 @@ def _superpose(query_sequence, hit_sequence, query_structure, hit_structure,
     per-residue CA deviation. Without a selection it fits all aligned pairs (old behaviour).
     """
     import numpy as np
-    from Bio import Align
     from Bio.PDB import Superimposer
 
-    aligner = Align.PairwiseAligner()
-    aligner.mode = "global"
-    aligner.open_gap_score = -10
-    aligner.extend_gap_score = -0.5
-    aligner.substitution_matrix = Align.substitution_matrices.load("BLOSUM62")
-    alignment = aligner.align(query_sequence, hit_sequence)[0]
-
+    # Structures always match the given sequences (_resolve_structure guarantees it), so
+    # residues are paired by aligning the given sequences.
     query_residues = [r for r in query_structure[0].get_residues() if "CA" in r]
     hit_residues = [r for r in hit_structure[0].get_residues() if "CA" in r]
+    alignment = _needle_aligner(end_gaps_free=False).align(_clean(query_sequence), _clean(hit_sequence))[0]
 
     pairs = []
     for (q_start, q_end), (h_start, h_end) in zip(*alignment.aligned.tolist()):
@@ -276,31 +380,12 @@ def get_structure(request: SoloStructureRequest):
 
     try:
         _check_atoms(request.atoms)
-        if request.alphafold_id:
-            pdb_text, af_error = _fetch_alphafold_pdb(request.alphafold_id)
-            if pdb_text:
-                return {
-                    "pdb": _filter_pdb_text(pdb_text, request.atoms),
-                    "source": "alphafold_db",
-                    "plddt_mean": _mean_plddt_from_pdb(pdb_text),
-                    "alphafold_error": None,
-                    "atoms": request.atoms,
-                }
-            pdb_text, plddt = _predict_structure(request.sequence)
-            return {
-                "pdb": _filter_pdb_text(pdb_text, request.atoms),
-                "source": "esmfold",
-                "plddt_mean": plddt,
-                "alphafold_error": af_error,
-                "atoms": request.atoms,
-            }
-
-        pdb_text, plddt = _predict_structure(request.sequence)
+        pdb_text, source, plddt, note = _resolve_structure(request.sequence, request.alphafold_id)
         return {
             "pdb": _filter_pdb_text(pdb_text, request.atoms),
-            "source": "esmfold",
+            "source": source,
             "plddt_mean": plddt,
-            "alphafold_error": None,
+            "alphafold_error": note,
             "atoms": request.atoms,
         }
 
@@ -318,16 +403,7 @@ def align_structures(request: AlignRequest):
     try:
         _check_atoms(request.atoms)
 
-        def resolve(sequence, alphafold_id):
-            """Returns (pdb_text, source_label, plddt_or_None, alphafold_error_or_None)."""
-            if alphafold_id:
-                pdb_text, af_error = _fetch_alphafold_pdb(alphafold_id)
-                if pdb_text:
-                    return pdb_text, "alphafold_db", _mean_plddt_from_pdb(pdb_text), None
-                pdb_text, plddt = _predict_structure(sequence)
-                return pdb_text, "esmfold", plddt, af_error
-            pdb_text, plddt = _predict_structure(sequence)
-            return pdb_text, "esmfold", plddt, None
+        resolve = _resolve_structure
 
         query_pdb, query_source, query_plddt, query_af_error = resolve(
             request.query_sequence, request.query_alphafold_id
@@ -376,3 +452,33 @@ def align_structures(request: AlignRequest):
 
     except Exception as error:
         raise HTTPException(status_code=502, detail=f"Structural alignment failed: {error}")
+
+
+@app.function(image=light_image, cpu=1.0, timeout=300)
+@modal.fastapi_endpoint(method="POST")
+def align_sequences(request: AlignSequencesRequest):
+    """Global pairwise alignment of one query against several targets, replacing the
+    EBI EMBOSS Needle calls: same matrix, gap penalties and statistics, no job queue."""
+    from fastapi import HTTPException
+
+    query = _clean(request.query_sequence)
+    targets = [_clean(t) for t in request.targets]
+    if not query:
+        raise HTTPException(status_code=400, detail="The query sequence is empty.")
+    if not 1 <= len(targets) <= 200:
+        raise HTTPException(status_code=400, detail="Give between 1 and 200 target sequences.")
+    if max([len(query)] + [len(t) for t in targets]) > 5000:
+        raise HTTPException(status_code=400, detail="Sequences must be 5000 residues or fewer.")
+
+    aligner = _needle_aligner()
+    results = []
+    for target in targets:
+        if not target:
+            results.append({"error": "Empty target sequence."})
+            continue
+        try:
+            results.append(_needle_align(query, target, aligner))
+        except Exception as error:  # one bad target should not fail the whole batch
+            results.append({"error": f"Alignment failed: {error}"})
+    return {"alignments": results, "method": "biopython_needle_equivalent"}
+
