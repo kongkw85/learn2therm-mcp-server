@@ -1,6 +1,7 @@
 const MODAL_EMBED_URL = "https://kongkw85--protein-embed-endpoint-embed.modal.run";
 const MODAL_STRUCTURE_ALIGN_URL = "https://kongkw85--protein-structure-endpoint-align-structures.modal.run";
 const MODAL_GET_STRUCTURE_URL = "https://kongkw85--protein-structure-endpoint-get-structure.modal.run";
+const MODAL_ALIGN_SEQUENCES_URL = "https://kongkw85--protein-structure-endpoint-align-sequences.us-east.modal.run";
 
 function cleanSequence(sequence) {
   const cleaned = sequence.replace(/\s+/g, "").toUpperCase().replace(/\*+$/, "");
@@ -26,8 +27,31 @@ async function embedSequence(sequence) {
   return data.embedding;
 }
 
-async function searchSupabase(env, vector, topK) {
-  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/match_learn2therm_meso_1k`, {
+// Which embedding to compare the query with. top_k counts distinct proteins of that kind;
+// each is returned with all its partners (one row per meso-thermo pair).
+const SEARCH_FUNCTIONS = {
+  meso: "match_learn2therm_meso_1k",
+  thermo: "match_learn2therm_thermo_1k",
+};
+
+function checkTarget(target) {
+  const value = (target || "meso").toString().trim().toLowerCase();
+  if (!SEARCH_FUNCTIONS[value]) {
+    throw new Error(`target must be one of ${Object.keys(SEARCH_FUNCTIONS).join(", ")}`);
+  }
+  return value;
+}
+
+function checkTopK(topK) {
+  const value = topK === undefined || topK === null || topK === "" ? 10 : Number(topK);
+  if (!Number.isInteger(value) || value < 1 || value > 50) {
+    throw new Error("top_k must be a whole number between 1 and 50");
+  }
+  return value;
+}
+
+async function searchSupabase(env, vector, topK, target = "meso") {
+  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${SEARCH_FUNCTIONS[target]}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -40,129 +64,33 @@ async function searchSupabase(env, vector, topK) {
     const text = await response.text();
     throw new Error(`Supabase RPC failed (${response.status}): ${text}`);
   }
-  return response.json();
+  const rows = await response.json();
+  return rows.map((row) => ({ search_target: target, ...row }));
+}
+
+async function searchHits(env, querySequence, topK, target) {
+  const cleaned = cleanSequence(querySequence);
+  const vector = await embedSequence(cleaned);
+  return { cleaned, hits: await searchSupabase(env, vector, checkTopK(topK), checkTarget(target)) };
 }
 
 // ============================================================
-// Sequence alignment via EBI EMBOSS Needle
+// Sequence alignment (Modal, Biopython: same settings and statistics as EMBOSS Needle)
 // ============================================================
 
-const EBI_NEEDLE_BASE = "https://www.ebi.ac.uk/Tools/services/rest/emboss_needle";
-
-async function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function submitNeedleJob(sequenceA, sequenceB, email) {
-  const body = new URLSearchParams({
-    email,
-    stype: "protein",
-    asequence: `>query\n${sequenceA}`,
-    bsequence: `>hit\n${sequenceB}`,
-  });
-
-  const response = await fetch(`${EBI_NEEDLE_BASE}/run`, {
+// Aligns the query against every target in one request. Returns one result per target,
+// in order: aligned sequences, % identity / similarity / gaps, mismatch regions.
+async function alignSequencesBatch(querySequence, targets) {
+  const response = await fetch(MODAL_ALIGN_SEQUENCES_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body.toString(),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query_sequence: querySequence, targets }),
   });
-
   if (!response.ok) {
-    throw new Error(`EBI job submission failed (${response.status}): ${await response.text()}`);
+    const text = await response.text();
+    throw new Error(`Sequence alignment failed (${response.status}): ${text}`);
   }
-
-  return (await response.text()).trim();
-}
-
-async function pollNeedleJob(jobId, maxAttempts = 10, delayMs = 5000) {
-  await sleep(8000);
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const response = await fetch(`${EBI_NEEDLE_BASE}/status/${jobId}`);
-    const status = (await response.text()).trim();
-
-    if (status === "FINISHED") return;
-    if (status === "ERROR" || status === "FAILURE" || status === "NOT_FOUND") {
-      throw new Error(`EBI alignment job failed with status: ${status}`);
-    }
-
-    await sleep(delayMs);
-  }
-  throw new Error("EBI alignment job timed out waiting for completion.");
-}
-
-async function fetchNeedleResult(jobId) {
-  const response = await fetch(`${EBI_NEEDLE_BASE}/result/${jobId}/out`);
-  if (!response.ok) {
-    throw new Error(`Fetching EBI alignment result failed (${response.status}): ${await response.text()}`);
-  }
-  return response.text();
-}
-
-function parseMismatchRegions(alignedA, alignedB) {
-  const regions = [];
-  let currentStart = null;
-
-  for (let i = 0; i < alignedA.length; i++) {
-    const isMismatch = alignedA[i] !== alignedB[i];
-    if (isMismatch && currentStart === null) {
-      currentStart = i;
-    }
-    if (!isMismatch && currentStart !== null) {
-      regions.push({ start: currentStart, end: i - 1 });
-      currentStart = null;
-    }
-  }
-  if (currentStart !== null) {
-    regions.push({ start: currentStart, end: alignedA.length - 1 });
-  }
-  return regions;
-}
-
-function parseAlignmentBlocks(outText, nameA, nameB) {
-  const lineRegex = /^(\S+)\s+(\d+)\s+([A-Za-z\-]+)\s+\d+\s*$/;
-  const chunksA = [];
-  const chunksB = [];
-
-  for (const line of outText.split("\n")) {
-    const match = line.match(lineRegex);
-    if (!match) continue;
-    const [, name, , chunk] = match;
-    if (name === nameA) chunksA.push(chunk);
-    else if (name === nameB) chunksB.push(chunk);
-  }
-
-  return {
-    alignedA: chunksA.join(""),
-    alignedB: chunksB.join(""),
-  };
-}
-
-async function alignSequences(sequenceA, sequenceB) {
-  const jobId = await submitNeedleJob(sequenceA, sequenceB, "kongkw85@gmail.com");
-  await pollNeedleJob(jobId);
-  const outText = await fetchNeedleResult(jobId);
-
-  const { alignedA, alignedB } = parseAlignmentBlocks(outText, "query", "hit");
-
-  if (!alignedA || !alignedB) {
-    throw new Error("Could not parse aligned sequences from EBI output.");
-  }
-
-  const mismatchRegions = parseMismatchRegions(alignedA, alignedB);
-
-  const identityMatch = outText.match(/Identity:\s+\d+\/\d+\s+\(([\d.]+)%\)/);
-  const similarityMatch = outText.match(/Similarity:\s+\d+\/\d+\s+\(([\d.]+)%\)/);
-  const gapsMatch = outText.match(/Gaps:\s+\d+\/\d+\s+\(([\d.]+)%\)/);
-
-  return {
-    aligned_query: alignedA,
-    aligned_hit: alignedB,
-    percent_identity: identityMatch ? parseFloat(identityMatch[1]) : null,
-    percent_similarity: similarityMatch ? parseFloat(similarityMatch[1]) : null,
-    percent_gaps: gapsMatch ? parseFloat(gapsMatch[1]) : null,
-    mismatch_regions: mismatchRegions,
-  };
+  return (await response.json()).alignments;
 }
 
 // ============================================================
@@ -232,49 +160,21 @@ async function getStructure(sequence, alphafoldId, atoms) {
 // Combined search + sequence-align pipeline
 // ============================================================
 
-async function runWithConcurrencyLimit(tasks, limit) {
-  const results = new Array(tasks.length);
-  let nextIndex = 0;
+async function searchAndAlign(env, querySequence, topK, target) {
+  const { cleaned, hits } = await searchHits(env, querySequence, topK, target);
 
-  async function worker() {
-    while (nextIndex < tasks.length) {
-      const currentIndex = nextIndex++;
-      try {
-        results[currentIndex] = await tasks[currentIndex]();
-      } catch (error) {
-        results[currentIndex] = { error: error.message };
-      }
-    }
-  }
+  // A protein can appear in several pairs, so align each distinct sequence once.
+  const unique = [...new Set(
+    hits.flatMap((hit) => [hit.meso_protein_sequence, hit.thermo_protein_sequence]).filter(Boolean)
+  )];
+  const alignments = unique.length ? await alignSequencesBatch(cleaned, unique) : [];
+  const bySequence = new Map(unique.map((sequence, i) => [sequence, alignments[i]]));
 
-  const workers = Array.from({ length: Math.min(limit, tasks.length) }, worker);
-  await Promise.all(workers);
-  return results;
-}
-
-async function searchAndAlign(env, querySequence, topK, concurrency = 4) {
-  const cleaned = cleanSequence(querySequence);
-  const vector = await embedSequence(cleaned);
-  const hits = await searchSupabase(env, vector, topK);
-
-  const alignmentTasks = hits.map((hit) => async () => {
-    const [mesoAlignment, thermoAlignment] = await Promise.all([
-      hit.meso_protein_sequence
-        ? alignSequences(cleaned, hit.meso_protein_sequence)
-        : Promise.resolve(null),
-      hit.thermo_protein_sequence
-        ? alignSequences(cleaned, hit.thermo_protein_sequence)
-        : Promise.resolve(null),
-    ]);
-
-    return {
-      ...hit,
-      query_vs_meso_alignment: mesoAlignment,
-      query_vs_thermo_alignment: thermoAlignment,
-    };
-  });
-
-  return runWithConcurrencyLimit(alignmentTasks, concurrency);
+  return hits.map((hit) => ({
+    ...hit,
+    query_vs_meso_alignment: bySequence.get(hit.meso_protein_sequence) || null,
+    query_vs_thermo_alignment: bySequence.get(hit.thermo_protein_sequence) || null,
+  }));
 }
 
 // ============================================================
@@ -284,32 +184,33 @@ async function searchAndAlign(env, querySequence, topK, concurrency = 4) {
 const TOOLS = [
   {
     name: "search_meso_hits",
-    description: "Embed a protein sequence and search for its nearest neighbors in the learn2therm meso database.",
+    description: "Embed a protein sequence (ESM-2) and find its nearest neighbours in the learn2therm meso-thermo homolog database (1,000 mesophilic proteins, 2,672 pairs). By default the query is compared with the mesophilic proteins; set target='thermo' to compare it with the thermophilic proteins instead. top_k counts distinct proteins of the searched kind; each is returned with all its partners (one row per meso-thermo pair), so there can be more rows than top_k. cosine_similarity is between the query and the protein searched.",
     inputSchema: {
       type: "object",
       properties: {
         query_sequence: { type: "string", description: "Raw protein sequence, one-letter amino acid codes" },
-        top_k: { type: "integer", description: "Number of hits to return", default: 10 },
+        top_k: { type: "integer", description: "Number of distinct proteins to return (1-50)", default: 10 },
+        target: { type: "string", enum: Object.keys(SEARCH_FUNCTIONS), default: "meso", description: "Which proteins to search: meso (mesophilic) or thermo (thermophilic)" },
       },
       required: ["query_sequence"],
     },
   },
   {
     name: "search_and_align",
-    description: "Search for the top nearest-neighbor proteins to a query sequence, then align the query against both the meso hit and its thermo homolog for each result.",
+    description: "Run search_meso_hits (same top_k and target), then globally align the query against both the meso and the thermo protein of every returned pair (Needleman-Wunsch, BLOSUM62, gap open 10, extend 0.5, end gaps free: the EMBOSS Needle defaults). Each alignment gives the aligned sequences, % identity, % similarity and % gaps of the alignment length, and mismatch_regions (start/end = 0-based alignment columns, query_start/query_end = query residue numbers).",
     inputSchema: {
       type: "object",
       properties: {
         query_sequence: { type: "string", description: "Raw protein sequence, one-letter amino acid codes" },
-        top_k: { type: "integer", description: "Number of hits to return and align", default: 10 },
-        concurrency: { type: "integer", description: "How many alignment jobs to run at once", default: 4 },
+        top_k: { type: "integer", description: "Number of distinct proteins to return and align (1-50)", default: 10 },
+        target: { type: "string", enum: Object.keys(SEARCH_FUNCTIONS), default: "meso", description: "Which proteins to search: meso (mesophilic) or thermo (thermophilic)" },
       },
       required: ["query_sequence"],
     },
   },
   {
     name: "align_structures",
-    description: "Predict/fetch 3D structures for a query and a hit sequence (AlphaFold Database when an alphafold_id is available, otherwise ESMFold), superimpose them, and return RMSD (over the fitted residues and over all aligned residues), per-residue CA deviations, a rendered overlay image, and a multi-model PDB (MODEL 1 = query, MODEL 2 = aligned hit) as text. All-atom PDB text for two models of ~120 residues is ~130 KB; use atoms='ca' or 'backbone' and/or include_query_model=false to keep the result small. Use fit_range or fit_min_plddt to fit on the conserved or confident core so floppy termini do not inflate the RMSD.",
+    description: "Predict/fetch 3D structures for a query and a hit sequence (AlphaFold Database when an alphafold_id is given and its model has exactly the given sequence; otherwise predicted from the given sequence with ESMFold, with the reason in *_alphafold_error), superimpose them, and return RMSD (over the fitted residues and over all aligned residues), per-residue CA deviations, a rendered overlay image, and a multi-model PDB (MODEL 1 = query, MODEL 2 = aligned hit) as text. All-atom PDB text for two models of ~120 residues is ~130 KB; use atoms='ca' or 'backbone' and/or include_query_model=false to keep the result small. Use fit_range or fit_min_plddt to fit on the conserved or confident core so floppy termini do not inflate the RMSD.",
     inputSchema: {
       type: "object",
       properties: {
@@ -327,7 +228,7 @@ const TOOLS = [
   },
   {
     name: "get_structure",
-    description: "Fetch (from AlphaFold Database, if an alphafold_id is provided and available) or predict (via ESMFold) the 3D structure for a single protein sequence, returning it as PDB text. The pLDDT is kept in the B-factor column. Use atoms='ca' or 'backbone' for a smaller result.",
+    description: "Fetch (from AlphaFold Database, if an alphafold_id is given and its model has exactly the given sequence) or otherwise predict (via ESMFold, from the given sequence) the 3D structure for a single protein sequence, returning it as PDB text. The pLDDT is kept in the B-factor column. Use atoms='ca' or 'backbone' for a smaller result.",
     inputSchema: {
       type: "object",
       properties: {
@@ -342,13 +243,11 @@ const TOOLS = [
 
 async function handleToolCall(env, name, args) {
   if (name === "search_meso_hits") {
-    const cleaned = cleanSequence(args.query_sequence);
-    const vector = await embedSequence(cleaned);
-    return await searchSupabase(env, vector, args.top_k || 10);
+    return (await searchHits(env, args.query_sequence, args.top_k, args.target)).hits;
   }
 
   if (name === "search_and_align") {
-    return await searchAndAlign(env, args.query_sequence, args.top_k || 10, args.concurrency || 4);
+    return await searchAndAlign(env, args.query_sequence, args.top_k, args.target);
   }
 
   if (name === "align_structures") {
@@ -441,7 +340,7 @@ export default {
         return jsonRpcResult(id, {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "protein-search-mcp", version: "1.0.0" },
+          serverInfo: { name: "protein-search-mcp", version: "1.1.0" },
         });
       }
 
@@ -454,7 +353,19 @@ export default {
       }
 
       if (method === "tools/call") {
-        const result = await handleToolCall(env, params.name, params.arguments || {});
+        if (!TOOLS.some((tool) => tool.name === params?.name)) {
+          return jsonRpcError(id, `Unknown tool: ${params?.name}`);
+        }
+        let result;
+        try {
+          result = await handleToolCall(env, params.name, params.arguments || {});
+        } catch (error) {
+          // A failed tool run is a normal result with isError, so the client sees the reason.
+          return jsonRpcResult(id, {
+            content: [{ type: "text", text: `Error: ${error.message}` }],
+            isError: true,
+          });
+        }
 
         if (result && result.isImageResult) {
           return jsonRpcResult(id, {
