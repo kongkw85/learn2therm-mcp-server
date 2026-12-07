@@ -36,8 +36,12 @@ The Worker itself has no model or database inside it. It checks the input, calls
 |---|---|---|
 | `search_meso_hits` | Embeds the query and returns the top-*k* nearest meso proteins, each paired with its thermo homolog (one row per meso–thermo pair). | `query_sequence` (required), `top_k` (default 10) |
 | `search_and_align` | Runs `search_meso_hits`, then aligns the query against **both** the meso hit and its thermo homolog for every result: % identity, % similarity, % gaps, aligned sequences and mismatch regions. | `query_sequence` (required), `top_k` (default 10), `concurrency` (default 4) |
-| `get_structure` | Returns one structure as PDB text: AlphaFold DB if `alphafold_id` is given and available, otherwise predicted with ESMFold. Includes the source and mean pLDDT. | `sequence` (required), `alphafold_id` |
-| `align_structures` | Gets structures for a query and a hit, superimposes them, and returns RMSD, the number of aligned residues, pLDDT, a PNG overlay and a combined two-model PDB (MODEL 1 = query, MODEL 2 = aligned hit). | `query_sequence`, `hit_sequence` (required), `query_alphafold_id`, `hit_alphafold_id` |
+| `get_structure` | Returns one structure as PDB text: AlphaFold DB if `alphafold_id` is given and available, otherwise predicted with ESMFold. pLDDT is kept in the B-factor column. Includes the source and mean pLDDT. | `sequence` (required), `alphafold_id`, `atoms` (`all` / `backbone` / `ca`, default `all`) |
+| `align_structures` | Gets structures for a query and a hit, superimposes them, and returns the RMSD over the fitted residues (`rmsd_fit`) and over all aligned residues (`rmsd_all_aligned`), per-residue CA deviations, pLDDT, a PNG overlay and a multi-model PDB (MODEL 1 = query, MODEL 2 = aligned hit). | `query_sequence`, `hit_sequence` (required), `query_alphafold_id`, `hit_alphafold_id`, `atoms` (default `all`), `include_query_model` (default `true`), `fit_range` (e.g. `11-96`), `fit_min_plddt` (e.g. `0.7`) |
+
+**Keeping structure results small:** MCP clients cap the size of a tool result (Claude: about 25,000 tokens). An all-atom, two-model PDB for a ~120-residue protein is ~130 KB and gets cut off. For overlays and RMSD, `atoms: "ca"` (~18 KB for two models) or `include_query_model: false` is enough; the query never moves, so it can be fetched once with `get_structure`.
+
+**Fitting on the core:** by default the superposition is fitted on every aligned residue, so flexible, low-confidence termini can inflate the RMSD. Use `fit_range` (query numbering) or `fit_min_plddt` to fit on the conserved or confident core; `rmsd_all_aligned` still reports the whole-chain value.
 
 **Sequence rules:** one-letter amino-acid codes (`ARNDCQEGHILKMFPSTWYVXBOU`), at most **1024 residues**. Whitespace and a trailing `*` are removed automatically.
 
