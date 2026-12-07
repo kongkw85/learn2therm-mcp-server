@@ -169,7 +169,17 @@ async function alignSequences(sequenceA, sequenceB) {
 // Structural tools (Modal: AlphaFold DB / ESMFold + RMSD + combined PDB)
 // ============================================================
 
-async function alignStructures(querySequence, queryAlphafoldId, hitSequence, hitAlphafoldId) {
+const ATOM_OPTIONS = ["all", "backbone", "ca"];
+
+function checkAtoms(atoms) {
+  const value = atoms || "all";
+  if (!ATOM_OPTIONS.includes(value)) {
+    throw new Error(`atoms must be one of ${ATOM_OPTIONS.join(", ")}`);
+  }
+  return value;
+}
+
+async function alignStructures(querySequence, queryAlphafoldId, hitSequence, hitAlphafoldId, options = {}) {
   const response = await fetch(MODAL_STRUCTURE_ALIGN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -178,6 +188,10 @@ async function alignStructures(querySequence, queryAlphafoldId, hitSequence, hit
       query_alphafold_id: queryAlphafoldId || null,
       hit_sequence: hitSequence,
       hit_alphafold_id: hitAlphafoldId || null,
+      atoms: checkAtoms(options.atoms),
+      include_query_model: options.include_query_model !== false,
+      fit_range: options.fit_range || null,
+      fit_min_plddt: options.fit_min_plddt ?? null,
     }),
   });
   if (!response.ok) {
@@ -187,11 +201,11 @@ async function alignStructures(querySequence, queryAlphafoldId, hitSequence, hit
   return response.json();
 }
 
-async function getStructure(sequence, alphafoldId) {
+async function getStructure(sequence, alphafoldId, atoms) {
   const response = await fetch(MODAL_GET_STRUCTURE_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sequence, alphafold_id: alphafoldId || null }),
+    body: JSON.stringify({ sequence, alphafold_id: alphafoldId || null, atoms: checkAtoms(atoms) }),
   });
   if (!response.ok) {
     const text = await response.text();
@@ -281,7 +295,7 @@ const TOOLS = [
   },
   {
     name: "align_structures",
-    description: "Predict/fetch 3D structures for a query and a hit sequence (AlphaFold Database when an alphafold_id is available, otherwise ESMFold), superimpose them, and return RMSD, a rendered overlay image, and a combined multi-model PDB (MODEL 1 = query, MODEL 2 = aligned hit) as text.",
+    description: "Predict/fetch 3D structures for a query and a hit sequence (AlphaFold Database when an alphafold_id is available, otherwise ESMFold), superimpose them, and return RMSD (over the fitted residues and over all aligned residues), per-residue CA deviations, a rendered overlay image, and a multi-model PDB (MODEL 1 = query, MODEL 2 = aligned hit) as text. All-atom PDB text for two models of ~120 residues is ~130 KB; use atoms='ca' or 'backbone' and/or include_query_model=false to keep the result small. Use fit_range or fit_min_plddt to fit on the conserved or confident core so floppy termini do not inflate the RMSD.",
     inputSchema: {
       type: "object",
       properties: {
@@ -289,18 +303,23 @@ const TOOLS = [
         query_alphafold_id: { type: "string", description: "Optional AlphaFold/UniProt ID for the query, if known" },
         hit_sequence: { type: "string", description: "Hit protein sequence" },
         hit_alphafold_id: { type: "string", description: "Optional AlphaFold/UniProt ID for the hit" },
+        atoms: { type: "string", enum: ATOM_OPTIONS, default: "all", description: "Atoms kept in the returned PDB: all, backbone (N, CA, C, O) or ca (CA only, ~1/8 the size)" },
+        include_query_model: { type: "boolean", default: true, description: "Include the query as MODEL 1. Set false to return only the superposed hit (the query does not move)." },
+        fit_range: { type: "string", description: "Query residue numbers to fit the superposition on, e.g. '11-96' or '5-40,60-90'. Default: all aligned residues." },
+        fit_min_plddt: { type: "number", description: "Fit only on residues whose pLDDT is at least this value in both models (0-1 or 0-100), e.g. 0.7." },
       },
       required: ["query_sequence", "hit_sequence"],
     },
   },
   {
     name: "get_structure",
-    description: "Fetch (from AlphaFold Database, if an alphafold_id is provided and available) or predict (via ESMFold) the 3D structure for a single protein sequence, returning it as PDB text.",
+    description: "Fetch (from AlphaFold Database, if an alphafold_id is provided and available) or predict (via ESMFold) the 3D structure for a single protein sequence, returning it as PDB text. The pLDDT is kept in the B-factor column. Use atoms='ca' or 'backbone' for a smaller result.",
     inputSchema: {
       type: "object",
       properties: {
         sequence: { type: "string", description: "Protein sequence" },
         alphafold_id: { type: "string", description: "Optional AlphaFold/UniProt ID, if known" },
+        atoms: { type: "string", enum: ATOM_OPTIONS, default: "all", description: "Atoms kept in the returned PDB: all, backbone (N, CA, C, O) or ca (CA only)" },
       },
       required: ["sequence"],
     },
@@ -320,18 +339,34 @@ async function handleToolCall(env, name, args) {
 
   if (name === "align_structures") {
     const result = await alignStructures(
-      args.query_sequence, args.query_alphafold_id, args.hit_sequence, args.hit_alphafold_id
+      args.query_sequence, args.query_alphafold_id, args.hit_sequence, args.hit_alphafold_id,
+      {
+        atoms: args.atoms,
+        include_query_model: args.include_query_model,
+        fit_range: args.fit_range,
+        fit_min_plddt: args.fit_min_plddt,
+      }
     );
 
     return {
       isImageResult: true,
       summary: {
         rmsd: result.rmsd,
+        rmsd_fit: result.rmsd_fit,
+        rmsd_all_aligned: result.rmsd_all_aligned,
+        n_fit_residues: result.n_fit_residues,
         n_aligned_residues: result.n_aligned_residues,
+        fit_selection: result.fit_selection,
+        fit_warning: result.fit_warning,
         query_structure_source: result.query_structure_source,
         query_plddt_mean: result.query_plddt_mean,
+        query_alphafold_error: result.query_alphafold_error,
         hit_structure_source: result.hit_structure_source,
         hit_plddt_mean: result.hit_plddt_mean,
+        hit_alphafold_error: result.hit_alphafold_error,
+        pdb_atoms: result.atoms,
+        pdb_models: result.include_query_model ? "MODEL 1 = query, MODEL 2 = superposed hit" : "MODEL 1 = superposed hit",
+        per_residue_deviation: result.per_residue_deviation,
       },
       imageBase64: result.rendered_image_base64,
       combinedPdb: result.combined_pdb,
@@ -339,13 +374,14 @@ async function handleToolCall(env, name, args) {
   }
 
   if (name === "get_structure") {
-    const result = await getStructure(args.sequence, args.alphafold_id);
+    const result = await getStructure(args.sequence, args.alphafold_id, args.atoms);
     return {
       isTextFileResult: true,
       summary: {
         source: result.source,
         plddt_mean: result.plddt_mean,
         alphafold_error: result.alphafold_error,
+        atoms: result.atoms,
       },
       pdbText: result.pdb,
     };
